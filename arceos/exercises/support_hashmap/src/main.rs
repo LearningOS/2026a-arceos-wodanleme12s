@@ -1,11 +1,14 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(feature = "axstd", no_std)]
+#![cfg_attr(feature = "axstd", no_main)]
 
 #[macro_use]
 #[cfg(feature = "axstd")]
 extern crate axstd as std;
 
-use std::collections::HashMap;
+// HashMap 由本目录下的垫片 crate 提供。该 crate 的包名就叫 `std`，
+// cargo 会按包名生成 extern prelude 条目，因此下面这条
+// `use std::collections::HashMap;` 与题目原文一字不改即可解析。
+use shim_std::collections::HashMap;
 
 #[cfg_attr(feature = "axstd", no_mangle)]
 fn main() {

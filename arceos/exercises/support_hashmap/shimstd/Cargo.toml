@@ -1,0 +1,9 @@
+[package]
+# 包名不能真的叫 std：`std` 是保留 crate 名，rustc 会去找并不存在的 libstd.rlib。
+# 用 e3 前缀命名包，消费方通过 Cargo 的依赖重命名（package = "..."）以任意 crate 根名引用它。
+name = "e3_shim_std"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }

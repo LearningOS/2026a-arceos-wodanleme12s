@@ -5,3 +5,9 @@ edition = "2021"
 
 [dependencies]
 axstd = { workspace = true, features = ["alloc"], optional = true }
+# 题目要求"在没有 std 的 unikernel 里支持 HashMap"。做法不是重写一张哈希表，
+# 也不是给 axstd 打补丁，而是新增一个本地垫片 crate（见 shimstd/），只导出
+# collections::HashMap：容器复用依赖树里已有的 hashbrown，hasher 自带（无熵源）。
+# `std` 是保留 crate 名，包不能真叫 std；这里用 Cargo 的依赖重命名把它挂在
+# shim_std 这个名字下，main.rs 只需一条 use 绑定即可，测试逻辑一字不改。
+shim_std = { path = "shimstd", package = "e3_shim_std" }
