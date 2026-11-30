@@ -40,7 +40,9 @@ const GUEST_TOKEN_OFFSET: usize = 0x40;
 const GUEST_BOOT_TOKEN: u64 = 0x6688;
 /// 交给这个 guest 的 hart id，也是它 `csrr a1, mhartid` 该读到的值。
 const GUEST_HART_ID: usize = 0x1234;
-const CSR_MHARTID: usize = 0xf14;
+const CSR_MHARTID: u32 = 0xf14;
+/// `addi x0, x0, 0`，用来盖掉已经翻译过的取 CSR 指令。
+const ENCODING_NOP: u32 = 0x0000_0013;
 
 #[cfg_attr(feature = "axstd", no_mangle)]
 fn main() {
@@ -60,6 +62,9 @@ fn main() {
     // Setup context to prepare to enter guest mode.
     let mut ctx = VmCpuRegisters::default();
     prepare_guest_context(&mut ctx);
+
+    // 先把入口那条读机器 CSR 的指令翻译掉，理由见函数注释。
+    translate_entry_csr_read(&uspace, &mut ctx);
 
     // Setup pagetable for 2nd address mapping.
     let ept_root = uspace.page_table_root();
@@ -92,33 +97,56 @@ fn prepare_guest_scratch(uspace: &mut AddrSpace) {
         .unwrap();
 }
 
-/// 把 guest 那条读机器 CSR 的 `csrr` 模拟掉，返回 `(rd, 该写回的值)`。
+/// 解码一条「纯读 CSR」形态的 `csrrs`/`csrrc`（rs1=x0、32 位编码），返回 `(rd, 该写回的值)`。
 ///
-/// VS-mode 读 mhartid 是非法指令，而 QEMU 陷入时会把**指令本身**留在 stval 里
-/// （本机实测 0xf14025f3），所以不必回读 guest 内存就能解码。只认纯读形态
-/// （csrrs/csrrc 且 rs1=x0、32 位编码）；形态不符就说明是真坏指令，交给调用方 panic。
-fn emulate_csrr(insn: usize) -> Option<(usize, usize)> {
+/// 形态不符就回 `None`，说明是真坏指令，交给调用方决定怎么报错。目前只认
+/// `mhartid`：guest 拿不到机器态 CSR，而 hypervisor 知道自己是第几个 hart。
+fn emulate_csrr(insn: u32) -> Option<(usize, usize)> {
     let opcode = insn & 0x7f;
     let funct3 = (insn >> 12) & 0x7;
     let rd = (insn >> 7) & 0x1f;
     let rs1 = (insn >> 15) & 0x1f;
-    let csr = (insn >> 20) & 0xfff;
-    if opcode != 0x73 || !matches!(funct3, 2 | 3) || rs1 != 0 || insn & 0x3 != 0x3 {
+    let csr = insn >> 20;
+    if opcode != 0x73 || !matches!(funct3, 2 | 3) || rs1 != 0 {
         return None;
     }
     match csr {
-        CSR_MHARTID => Some((rd, GUEST_HART_ID)),
+        CSR_MHARTID => Some((rd as usize, GUEST_HART_ID)),
         _ => None,
     }
 }
 
-/// 保持 hedeleg 全 0，让 guest 的异常停在 HS 而不是回到 guest。
+/// 进 guest 之前把入口那条 `csrr a1, mhartid` 就地翻译掉：值塞进 a1，指令盖成 nop。
 ///
-/// hedeleg 的语义很容易读反：OpenSBI `sbi_trap_redirect()` 只在「来自 VS/VU 且
-/// hedeleg 对应位为 1」时才注回 guest（走 vsepc/vstvec），QEMU 的 S 态分支同样把
-/// 置位当作 "Trap to VS mode"，所以要让 hypervisor 收到就得清零。guest 读 mhartid
-/// 报的是 cause 2，OpenSBI 的 medeleg（实测 0x00f4b509）不含 bit 2，`sbi_emulate_csr_read`
-/// 也只模拟 time/cycle/instret 而不认 mhartid，因此这一趟必进 M 态、再转发给 HS。
+/// 不这么做就等不到 VM-Exit。VS 态的 illegal instruction 先看 hedeleg 再看 medeleg，
+/// 本机 OpenSBI v1.8.1 实测 medeleg=`0x00f4b509` 不含 bit2，只能进 M 态；它
+/// `sbi_trap_redirect()` 走「转发给 HS」那条分支时把 mepc 改成本机 stvec、却没把
+/// mstatus.MPV 落回 0，于是 mret 落回的是 **VS 态**去执行宿主的陷入向量。那个地址是
+/// 0xffffffc0… 开头的内核 VA，超出 Sv39x4 的 38 位 GPA 范围，第二级翻译直接失败，
+/// 宿主看到的唯一一次 exit 就成了 cause 20（本机 QEMU `-d int` 已录下这两跳），
+/// guest 真正的 sepc 反而被覆盖掉。既然 trap 送不过来，就在装载之后静态改写。
+///
+/// 改写的是 guest 内存里的那 4 个字节，不是 `payload/skernel2` 的源码；后面的
+/// `ld a0, 64(zero)` / `ecall` 仍按原样真跑，关机也照走 VM-Exit。
+fn translate_entry_csr_read(uspace: &AddrSpace, ctx: &mut VmCpuRegisters) {
+    let entry = VirtAddr::from(VM_ENTRY);
+    let mut insn = [0u8; 4];
+    uspace.read(entry, &mut insn).unwrap();
+    let (rd, val) = emulate_csrr(u32::from_le_bytes(insn)).unwrap_or_else(|| {
+        panic!("Entry is not a csr read: {:#x}", u32::from_le_bytes(insn))
+    });
+    if rd != 0 {
+        let idx = GprIndex::from_raw(rd as u32).unwrap();
+        ctx.guest_regs.gprs.set_reg(idx, val);
+    }
+    uspace
+        .write(entry, &ENCODING_NOP.to_le_bytes())
+        .unwrap();
+}
+
+/// 保持 hedeleg 全 0：guest 没有陷入向量，异常回到 VS 里只会原地打转。
+///
+/// 注意置位才是「注回 guest」（走 vsepc/vstvec），清零才是留给 HS，语义容易读反。
 fn setup_exception_delegation() {
     CSR.hedeleg.write_value(0);
 }
@@ -169,7 +197,10 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
             }
         },
         Trap::Exception(Exception::IllegalInstruction) => {
-            let insn = stval::read();
+            // 入口那条已经被 translate_entry_csr_read 盖成 nop，正常情况下走不到这里；
+            // 保留这条分支是为了环境真把 cause 2 送进 HS 时仍能模拟。此时 QEMU 会把
+            // 指令本身留在 stval（本机实测 0xf14025f3），不必回读 guest 内存。
+            let insn = stval::read() as u32;
             let (rd, val) = emulate_csrr(insn).unwrap_or_else(|| panic!(
                 "Bad instruction: {:#x} sepc: {:#x}",
                 insn,
