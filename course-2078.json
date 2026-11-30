@@ -2,8 +2,8 @@
   "schema": 1,
   "courseId": 2078,
   "repository": "LearningOS/2026a-arceos-wodanleme12s",
-  "commit": "14cfa848563f0e028064d5b11628e89e41efaf5d",
-  "score": 500,
+  "commit": "9be3d3407c9e20db69582aa3224ca1d24a2f8762",
+  "score": 600,
   "totalScore": 600,
   "exercises": [
     {
@@ -37,8 +37,8 @@
     {
       "name": "sys_map",
       "max": 100,
-      "score": 0,
-      "status": "fail",
+      "score": 100,
+      "status": "pass",
       "exitCode": 0
     },
     {
@@ -50,9 +50,9 @@
     }
   ],
   "student": "wodanleme12s",
-  "runId": "46347034342",
+  "runId": "46350750361",
   "runAttempt": "1",
   "upload": {
-    "status": "accepted"
+    "status": "pending"
   }
 }
