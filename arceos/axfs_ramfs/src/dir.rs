@@ -67,6 +67,73 @@ impl DirNode {
         children.remove(name);
         Ok(())
     }
+
+    /// Renames `src_name` to `dst_name` **inside this very directory**.
+    ///
+    /// 只换父表里的键，节点对象本身还是同一个 `Arc`：改名前已经打开的 fd 改名后仍读到
+    /// 同一份数据，这是 rename 的别名语义，"读出来另写一份再删源"换不到它。因为条目始终
+    /// 留在同一个目录里，孩子的 `parent` 反向指针无需改动；一旦允许跨目录就得同时维护两侧
+    /// 父表和孩子父亲，那是另一套语义，本 fs 明确不支持（见 `VfsNodeOps::rename`）。
+    fn rename_here(&self, src_name: &str, dst_name: &str) -> VfsResult {
+        if src_name == dst_name {
+            return Ok(()); // 改名成自己这个名是无操作，不该把条目折腾没
+        }
+        let mut children = self.children.write();
+        let node = children.get(src_name).cloned().ok_or(VfsError::NotFound)?;
+        if let Some(dst) = children.get(dst_name) {
+            // 覆盖目标按类型把关：目录只能被空目录顶掉，文件与目录不得互相顶替。
+            let dst_dir = dst.as_any().downcast_ref::<DirNode>();
+            match (node.as_any().is::<DirNode>(), dst_dir) {
+                (true, Some(d)) if !d.children.read().is_empty() => {
+                    return Err(VfsError::DirectoryNotEmpty)
+                }
+                (true, None) | (false, Some(_)) => return Err(VfsError::InvalidInput),
+                _ => {}
+            }
+        }
+        children.remove(src_name);
+        children.insert(dst_name.into(), node);
+        Ok(())
+    }
+
+    /// Resolve `name` as a directory relative to this one, the same way `create`
+    /// and `remove` walk a path: `""`/`.` stay put, `..` goes up.
+    fn sub_dir(&self, name: &str) -> VfsResult<VfsNodeRef> {
+        match name {
+            "" | "." => {
+                let me = self.this.upgrade().ok_or(VfsError::NotFound)?;
+                Ok(me)
+            }
+            ".." => self.parent().ok_or(VfsError::NotFound),
+            _ => self
+                .children
+                .read()
+                .get(name)
+                .cloned()
+                .ok_or(VfsError::NotFound),
+        }
+    }
+
+    /// Walk a list of directory segments down from this node, rejecting any
+    /// segment that resolves to something other than a directory.
+    fn walk_dir(&self, dirs: &[&str]) -> VfsResult<VfsNodeRef> {
+        let mut node = self
+            .this
+            .upgrade()
+            .map(|me| me as VfsNodeRef)
+            .ok_or(VfsError::NotFound)?;
+        for seg in dirs {
+            let next = {
+                let dir = node
+                    .as_any()
+                    .downcast_ref::<DirNode>()
+                    .ok_or(VfsError::InvalidInput)?;
+                dir.sub_dir(seg)?
+            };
+            node = next;
+        }
+        Ok(node)
+    }
 }
 
 impl VfsNodeOps for DirNode {
@@ -165,7 +232,48 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    /// Rename an entry of this RAM filesystem.
+    ///
+    /// 难点不在换键，而在**两个入参不在同一坐标系**：`axfs` 的
+    /// `RootDirectory::rename` 只给 src 剥掉挂载前缀，dst 是原样转发的
+    /// （`modules/axfs/src/root.rs` 里那句 `fs.root_dir().rename(rest_path, dst_path)`），
+    /// 于是 `/tmp/f1 -> /tmp/f2` 到本 fs 时是 `"/f1"` 与 `"/tmp/f2"` —— dst 多出来的
+    /// 那一段是挂载点，在本 fs 里根本查不到。
+    ///
+    /// 这里按**段数差**剥掉 dst 的头部（差值恰好等于挂载前缀的段数），再要求两边的父目录
+    /// 段逐段相等：相等就是同目录换名，不等就是调用方要的跨目录 move，按题意
+    /// （"Only support rename, NOT move"）拒绝。之所以不直接取 basename：那样
+    /// `/tmp/a/x -> /tmp/b/y` 会被当成同级改名悄悄做掉，是错的，只是本题的用例看不见。
+    fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
+        log::debug!("rename {} -> {} at ramfs", src_path, dst_path);
+        let src = components(src_path);
+        let dst = components(dst_path);
+        let (&src_name, src_dirs) = src.split_last().ok_or(VfsError::InvalidInput)?;
+        let (&dst_name, dst_dirs) = dst.split_last().ok_or(VfsError::InvalidInput)?;
+        if src_name == ".." {
+            return Err(VfsError::InvalidInput); // 目录自身不可改名
+        }
+        let skip = dst.len().saturating_sub(src.len());
+        if dst_dirs.get(skip..).unwrap_or(&[]) != src_dirs {
+            return Err(VfsError::InvalidInput); // move, not rename
+        }
+        let parent = self.walk_dir(src_dirs)?;
+        let parent = parent
+            .as_any()
+            .downcast_ref::<DirNode>()
+            .ok_or(VfsError::InvalidInput)?;
+        parent.rename_here(src_name, dst_name)
+    }
+
     axfs_vfs::impl_vfs_dir_default! {}
+}
+
+/// Path segments, with empty ones and `.` dropped so that a leading `/` or an
+/// in-path `.` never skews the depth arithmetic used by [`DirNode::rename`].
+fn components(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect()
 }
 
 fn split_path(path: &str) -> (&str, Option<&str>) {
