@@ -2,7 +2,7 @@
   "schema": 1,
   "courseId": 2078,
   "repository": "LearningOS/2026a-arceos-wodanleme12s",
-  "commit": "9be3d3407c9e20db69582aa3224ca1d24a2f8762",
+  "commit": "4ef01458ed54ce7f3a2c2e927ceee4468d54a47e",
   "score": 600,
   "totalScore": 600,
   "exercises": [
@@ -50,9 +50,9 @@
     }
   ],
   "student": "wodanleme12s",
-  "runId": "46350750361",
+  "runId": "46353115674",
   "runAttempt": "1",
   "upload": {
-    "status": "accepted"
+    "status": "pending"
   }
 }
