@@ -6,6 +6,8 @@ use axhal::trap::{register_trap_handler, SYSCALL};
 use axerrno::LinuxError;
 use axtask::current;
 use axtask::TaskExtRef;
+use axhal::mem::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
+use memory_addr::VirtAddrRange;
 use axhal::paging::MappingFlags;
 use arceos_posix_api as api;
 
@@ -131,16 +133,83 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
+/// 把用户的 mmap 请求落进当前任务的地址空间。
+///
+/// 这版 `AddrSpace` 只有 `Backend::Alloc`，没有文件后端，所以 `populate = true`
+/// 只保证物理页立刻配好、内容却还是旧的；文件映射必须自己 `seek` 到 offset 再
+/// 一段段读出来 `write` 进去。选址从 0x1000 开始找洞，不是为了好看——`mapfile.c`
+/// 判的是 `addr == NULL`，真返回 0 就会被用户态当成映射失败。
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    let size = length
+        .checked_add(PAGE_SIZE_4K - 1)
+        .map(|v| v & !(PAGE_SIZE_4K - 1))
+        .unwrap_or(0);
+    if size == 0 {
+        return -(LinuxError::EINVAL.code() as isize);
+    }
+
+    let mmap_flags = MmapFlags::from_bits_truncate(flags);
+    let mmap_prot = MmapProt::from_bits_truncate(prot);
+    let hint = if addr.is_null() {
+        VirtAddr::from(PAGE_SIZE_4K)
+    } else {
+        VirtAddr::from(addr as usize).align_down_4k()
+    };
+
+    let aspace = current().task_ext().aspace.clone();
+    let mut aspace = aspace.lock();
+
+    let vaddr = if mmap_flags.contains(MmapFlags::MAP_FIXED) {
+        hint
+    } else {
+        let limit = VirtAddrRange::from_start_size(aspace.base(), aspace.size());
+        match aspace.find_free_area(hint, size, limit) {
+            Some(va) => va,
+            None => return -(LinuxError::ENOMEM.code() as isize),
+        }
+    };
+
+    if mmap_flags.contains(MmapFlags::MAP_FIXED) {
+        // 覆盖已有映射：先把区间拆掉，map_alloc 遇到重叠是直接报错的。
+        let _ = aspace.unmap(vaddr, size);
+    }
+    let map_flags = MappingFlags::from(mmap_prot) | MappingFlags::USER;
+    if aspace.map_alloc(vaddr, size, map_flags, true).is_err() {
+        return -(LinuxError::ENOMEM.code() as isize);
+    }
+
+    if !mmap_flags.contains(MmapFlags::MAP_ANONYMOUS) && fd >= 0 {
+        let saved = api::sys_lseek(fd, 0, 1); // SEEK_CUR
+        if offset > 0 && api::sys_lseek(fd, offset as api::ctypes::off_t, 0) < 0 {
+            aspace.unmap(vaddr, size).ok(); // 失败的 mmap 不该把地址空间占住
+            return -(LinuxError::EINVAL.code() as isize);
+        }
+        let mut copied = 0usize;
+        while copied < size {
+            let mut buf = alloc::vec![0u8; (size - copied).min(PAGE_SIZE_4K)];
+            let n = api::sys_read(fd, buf.as_mut_ptr() as *mut c_void, buf.len());
+            if n <= 0 {
+                break; // 短读/EOF/坏 fd：剩下的保持零页，Linux 也是这么给的
+            }
+            let n = n as usize;
+            if aspace.write(vaddr + copied, &buf[..n]).is_err() {
+                break;
+            }
+            copied += n;
+        }
+        if saved >= 0 {
+            api::sys_lseek(fd, saved, 0); // 不该因为建映射把调用方的读写位置挪走
+        }
+    }
+
+    vaddr.as_usize() as isize
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {
